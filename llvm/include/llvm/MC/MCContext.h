@@ -624,6 +624,10 @@ public:
                                          GOFF::PRAttr PRAttributes,
                                          MCSection *Parent);
 
+  /// Look up a previously created GOFF section whose name begins with
+  /// \p Name (i.e. the section name component of the uniquing key).
+  /// Returns the first matching section, or nullptr if none found.
+  LLVM_ABI MCSectionGOFF *lookupGOFFSection(StringRef Name) const;
   LLVM_ABI MCSectionCOFF *
   getCOFFSection(StringRef Section, unsigned Characteristics,
                  StringRef COMDATSymName, int Selection,

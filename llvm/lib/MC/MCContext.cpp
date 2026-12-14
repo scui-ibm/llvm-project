@@ -774,6 +774,19 @@ MCSectionGOFF *MCContext::getGOFFSection(SectionKind Kind, StringRef Name,
                                       /*IsVirtual=*/false);
 }
 
+MCSectionGOFF *MCContext::lookupGOFFSection(StringRef Name) const {
+  // The uniquing key is "sectionname" for SD, "sectionname/parentname" for ED,
+  // and "sectionname/edname/sdname" for PR.  We match any entry whose key
+  // starts with Name followed by '\0' or '/'.
+  for (auto &[Key, Sec] : GOFFUniquingMap) {
+    StringRef K(Key);
+    if (K.starts_with(Name) &&
+        (K.size() == Name.size() || K[Name.size()] == '/'))
+      return Sec;
+  }
+  return nullptr;
+}
+
 MCSectionCOFF *MCContext::getCOFFSection(StringRef Section,
                                          unsigned Characteristics,
                                          StringRef COMDATSymName, int Selection,

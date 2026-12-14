@@ -20,6 +20,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/BinaryFormat/GOFF.h"
@@ -747,12 +748,20 @@ private:
     return Lexer.is(AsmToken::EndOfStatement) || Lexer.is(AsmToken::Space);
   }
 
+  bool parseParenInt(int64_t &Val, const std::string &KeyU);
+  bool parseParenIdent(StringRef &Ident, const std::string &KeyU);
   bool parseHLASMSymName(StringRef &Name);
+  static std::string stripHLASMContinuations(StringRef Raw, unsigned StartCol);
+  static std::string unescapeHLASMString(StringRef S);
+  unsigned getColumn(SMLoc Loc);
   bool parseOptionalComma();
 
   bool parseHLASMLabel(StringRef &LabelVal, SMLoc &LabelLoc);
 
   bool parseDirectiveCSECT(StringRef SDName, SMLoc Loc);
+  bool parseDirectiveCATTR(StringRef EDName, SMLoc Loc);
+  bool parseDirectiveXATTR(StringRef SymName, SMLoc Loc);
+  bool parseDirectiveALIAS(StringRef SymName, SMLoc Loc);
   bool parseDirectiveEXTRN(StringRef DirName, SMLoc Loc);
   bool parseDirectiveENTRY(StringRef DirName, SMLoc Loc);
   bool parseDirectiveEND(StringRef DirName, SMLoc Loc);
@@ -6513,6 +6522,53 @@ bool AsmParser::parseMSInlineAsm(
   return false;
 }
 
+bool HLASMAsmParser::parseParenInt(int64_t &Val, const std::string &KeyU) {
+  skipSpaces();
+  if (Lexer.isNot(AsmToken::LParen))
+    return TokError("expected '(' after " + KeyU);
+  Lex();
+  skipSpaces();
+  if (Lexer.is(AsmToken::Integer)) {
+    SMLoc NumLoc = Lexer.getLoc();
+    std::string Digits;
+    while (Lexer.is(AsmToken::Integer)) {
+      Digits += getTok().getString().str();
+      Lex();
+      // Blanks after column 72 of a continued line precede the next piece.
+      skipSpaces();
+    }
+    if (StringRef(Digits).getAsInteger(10, Val))
+      return Error(NumLoc, "invalid integer");
+  } else if (parseAbsoluteExpression(Val)) {
+    return true;
+  }
+  skipSpaces();
+  if (Lexer.isNot(AsmToken::RParen))
+    return TokError("expected ')' after " + KeyU);
+  Lex();
+  return false;
+}
+
+bool HLASMAsmParser::parseParenIdent(StringRef &Ident, const std::string &KeyU) {
+  skipSpaces();
+  if (Lexer.isNot(AsmToken::LParen))
+    return TokError("expected '(' after " + KeyU);
+  Lex();
+  skipSpaces();
+  // Accept both identifier tokens (e.g. ANY) and integer tokens (e.g. 64).
+  if (Lexer.is(AsmToken::Integer)) {
+    Ident = getTok().getString();
+    Lex();
+  } else if (parseHLASMSymName(Ident)) {
+    return TokError("expected identifier or integer");
+  }
+  skipSpaces();
+  if (Lexer.isNot(AsmToken::RParen))
+    return TokError("expected ')' after " + KeyU);
+  Lex();
+  return false;
+}
+
 bool HLASMAsmParser::parseHLASMSymName(StringRef &Name) {
   auto isNamePart = [](AsmToken::TokenKind K) {
     return K == AsmToken::Identifier || K == AsmToken::Integer ||
@@ -6542,6 +6598,55 @@ bool HLASMAsmParser::parseHLASMSymName(StringRef &Name) {
 
   Name = getContext().allocateString(Combined);
   return false;
+}
+
+std::string HLASMAsmParser::stripHLASMContinuations(StringRef Raw,
+                                                    unsigned StartCol) {
+  std::string Out;
+  unsigned Col = StartCol;
+  while (!Raw.empty()) {
+    size_t EOL = Raw.find_first_of("\r\n");
+    if (EOL == StringRef::npos) {
+      Out += Raw;
+      break;
+    }
+    size_t Keep = Col < 71 ? std::min<size_t>(EOL, 71 - Col) : 0;
+    Out += Raw.substr(0, Keep);
+    Raw = Raw.drop_front(EOL);
+    Raw = Raw.consume_front("\r\n") ? Raw : Raw.drop_front(1);
+    Raw = Raw.drop_front(std::min<size_t>(15, Raw.size()));
+    Col = 15;
+  }
+  return Out;
+}
+
+std::string HLASMAsmParser::unescapeHLASMString(StringRef S) {
+  std::string Out;
+  Out.reserve(S.size());
+  for (size_t I = 0, E = S.size(); I < E; ++I) {
+    if (S[I] == '&' && I + 1 < E && S[I + 1] == '&') {
+      Out += '&';
+      ++I;
+    } else if (S[I] == '\'' && I + 1 < E && S[I + 1] == '\'') {
+      Out += '\'';
+      ++I;
+    } else {
+      Out += S[I];
+    }
+  }
+  return Out;
+}
+
+unsigned HLASMAsmParser::getColumn(SMLoc Loc) {
+  SourceMgr &SM = getSourceManager();
+  const MemoryBuffer *Buf =
+      SM.getMemoryBuffer(SM.FindBufferContainingLoc(Loc));
+  const char *P = Loc.getPointer();
+  const char *Start = P;
+  while (Start > Buf->getBufferStart() && Start[-1] != '\n' &&
+         Start[-1] != '\r')
+    --Start;
+  return P - Start;
 }
 
 bool HLASMAsmParser::parseOptionalComma() {
@@ -6631,6 +6736,409 @@ bool HLASMAsmParser::parseDirectiveCSECT(StringRef SDName, SMLoc Loc) {
   ED->setAlignment(Align(8));
 
   getStreamer().switchSection(ED);
+  return false;
+}
+
+bool HLASMAsmParser::parseDirectiveCATTR(StringRef EDName, SMLoc Loc) {
+  if (EDName.empty())
+    return Error(Loc, "CATTR requires a label (class name) in column 1");
+
+  // Mark the ED-name symbol as redefinable for repeated CATTR occurrences.
+  MCSymbol *EDSym = getContext().lookupSymbol(EDName);
+  if (EDSym)
+    EDSym->setRedefinable(true);
+
+  // Find the current SD. After a CSECT we are on its C_CODE64 ED (a child of
+  // the SD), so walk up to the SD.
+  MCSection *CurSec = getStreamer().getCurrentSectionOnly();
+  if (!CurSec)
+    return Error(Loc, "CATTR must follow a CSECT");
+
+  MCSectionGOFF *ParentSD = static_cast<MCSectionGOFF *>(CurSec)->getParentSD();
+  if (!ParentSD)
+    return Error(Loc, "CATTR must follow a CSECT");
+
+  // Attribute defaults.
+  GOFF::EDAttr Attr;
+  Attr.Rmode = GOFF::ESD_RMODE_64;
+  uint8_t AlignLog = 3;
+  StringRef PartName;
+  bool IsExecutable = false; // track EXECUTABLE/NOTEXECUTABLE for PR
+
+  // PR-specific attribute defaults (only used when PART(...) is present).
+  GOFF::PRAttr PRAttrOverride;
+  PRAttrOverride.Linkage = GOFF::ESD_LT_XPLink;
+  PRAttrOverride.BindingScope = GOFF::ESD_BSC_Section;
+  PRAttrOverride.BindingStrength = GOFF::ESD_BST_Strong;
+  PRAttrOverride.IsRenameable = true;
+
+  // Parse comma-separated key[([val])] options until EOL.
+  while (!isEOL()) {
+    parseOptionalComma();
+    if (isEOL())
+      break;
+    StringRef Key;
+    SMLoc KeyLoc = Lexer.getLoc();
+    if (parseIdentifier(Key))
+      return TokError("expected CATTR keyword");
+
+    std::string KeyU = Key.upper();
+    if (KeyU == "ALIGN") {
+      int64_t Val;
+      if (parseParenInt(Val, KeyU))
+        return true;
+      if (Val < 0 || Val > 12)
+        return Error(KeyLoc, "ALIGN value out of range (0–12)");
+      AlignLog = static_cast<uint8_t>(Val);
+    } else if (KeyU == "FILL") {
+      int64_t Val;
+      if (parseParenInt(Val, KeyU))
+        return true;
+      Attr.FillByteValue = static_cast<uint8_t>(Val);
+    } else if (KeyU == "DEFLOAD") {
+      Attr.LoadBehavior = GOFF::ESD_LB_Deferred;
+    } else if (KeyU == "NOLOAD") {
+      Attr.LoadBehavior = GOFF::ESD_LB_NoLoad;
+    } else if (KeyU == "NOTEXECUTABLE") {
+      IsExecutable = false;
+    } else if (KeyU == "EXECUTABLE") {
+      IsExecutable = true;
+    } else if (KeyU == "READONLY") {
+      Attr.IsReadOnly = true;
+    } else if (KeyU == "CHANGE") {
+      // CHANGE → structured (byte-oriented records with change bits).
+      Attr.TextStyle = GOFF::ESD_TS_Structured;
+    } else if (KeyU == "MERGE") {
+      // MERGE → binder merges identical classes rather than concatenating.
+      Attr.BindAlgorithm = GOFF::ESD_BA_Merge;
+    } else if (KeyU == "REMOVABLE") {
+      Attr.IsRemovable = true;
+    } else if (KeyU == "NAMESPACE") {
+      StringRef NSStr;
+      if (parseParenIdent(NSStr, KeyU))
+        return true;
+      std::string NSU = NSStr.upper();
+      Attr.NameSpace = StringSwitch<GOFF::ESDNameSpaceId>(NSU)
+                           .Case("NORMAL", GOFF::ESD_NS_NormalName)
+                           .Case("PARTS", GOFF::ESD_NS_Parts)
+                           .Case("PMB", GOFF::ESD_NS_ProgramManagementBinder)
+                           .Case("PSEUDOREG", GOFF::ESD_NS_PseudoRegister)
+                           .Default(static_cast<GOFF::ESDNameSpaceId>(~0u));
+      if (Attr.NameSpace == static_cast<GOFF::ESDNameSpaceId>(~0u))
+        return Error(KeyLoc, "unknown NAMESPACE value '" + NSStr + "'");
+    } else if (KeyU == "RSECT") {
+      int64_t Val;
+      if (parseParenInt(Val, KeyU))
+        return true;
+      if (Val < 0 || Val > 3)
+        return Error(KeyLoc, "RSECT value out of range (0–3)");
+      Attr.ReservedQwords = static_cast<GOFF::ESDReserveQwords>(Val);
+    } else if (KeyU == "PRIORITY") {
+      // PRIORITY(n) sets the sort key on the PR symbol.
+      int64_t Val;
+      if (parseParenInt(Val, KeyU))
+        return true;
+      PRAttrOverride.SortKey = static_cast<uint32_t>(Val);
+    } else if (KeyU == "LINKAGE") {
+      // LINKAGE inside CATTR applies to the PR linkage type.
+      StringRef Val;
+      if (parseParenIdent(Val, KeyU))
+        return true;
+      std::string ValU = Val.upper();
+      if (ValU == "OS")
+        PRAttrOverride.Linkage = GOFF::ESD_LT_OS;
+      else if (ValU == "XPLINK")
+        PRAttrOverride.Linkage = GOFF::ESD_LT_XPLink;
+      else
+        return Error(KeyLoc, "unknown LINKAGE value '" + Val + "'");
+    } else if (KeyU == "SCOPE") {
+      // SCOPE inside CATTR applies to the PR binding scope.
+      StringRef Val;
+      if (parseParenIdent(Val, KeyU))
+        return true;
+      std::string ValU = Val.upper();
+      PRAttrOverride.BindingScope =
+          StringSwitch<GOFF::ESDBindingScope>(ValU)
+              .Case("SECTION", GOFF::ESD_BSC_Section)
+              .Case("MODULE", GOFF::ESD_BSC_Module)
+              .Case("LIBRARY", GOFF::ESD_BSC_Library)
+              .Case("EXPORT", GOFF::ESD_BSC_ImportExport)
+              .Default(GOFF::ESD_BSC_Unspecified);
+      if (PRAttrOverride.BindingScope == GOFF::ESD_BSC_Unspecified)
+        return Error(KeyLoc, "unknown SCOPE value '" + Val + "'");
+    } else if (KeyU == "WEAK") {
+      PRAttrOverride.BindingStrength = GOFF::ESD_BST_Weak;
+    } else if (KeyU == "STRONG") {
+      PRAttrOverride.BindingStrength = GOFF::ESD_BST_Strong;
+    } else if (KeyU == "RENAME") {
+      PRAttrOverride.IsRenameable = true;
+    } else if (KeyU == "NORENAME") {
+      PRAttrOverride.IsRenameable = false;
+    } else if (KeyU == "RMODE") {
+      StringRef RmodeStr;
+      if (parseParenIdent(RmodeStr, KeyU))
+        return true;
+      Attr.Rmode = StringSwitch<GOFF::ESDRmode>(RmodeStr)
+                       .Case("24", GOFF::ESD_RMODE_24)
+                       .Case("31", GOFF::ESD_RMODE_31)
+                       .Case("64", GOFF::ESD_RMODE_64)
+                       .Default(GOFF::ESD_RMODE_None);
+      if (Attr.Rmode == GOFF::ESD_RMODE_None)
+        return Error(KeyLoc, "unknown RMODE value '" + RmodeStr + "'");
+    } else if (KeyU == "PART") {
+      if (parseParenIdent(PartName, KeyU))
+        return true;
+    } else {
+      // Unknown / future key — skip the optional (val) argument.
+      if (Lexer.is(AsmToken::LParen)) {
+        Lex();
+        unsigned Depth = 1;
+        while (Depth > 0 && Lexer.isNot(AsmToken::Eof)) {
+          if (Lexer.is(AsmToken::LParen))
+            ++Depth;
+          else if (Lexer.is(AsmToken::RParen))
+            --Depth;
+          Lex();
+        }
+      }
+    }
+    parseOptionalComma();
+  }
+
+  MCContext &Ctx = getContext();
+  SectionKind Kind = (!Attr.IsReadOnly || !IsExecutable)
+                         ? SectionKind::getData()
+                         : SectionKind::getText();
+
+  MCSectionGOFF *ED = Ctx.getGOFFSection(Kind, EDName, Attr, ParentSD);
+  ED->setAlignment(Align(1ULL << AlignLog));
+
+  if (!PartName.empty()) {
+    PartName = Ctx.getCanonicalHLASMName(PartName);
+    PRAttrOverride.Executable =
+        IsExecutable ? GOFF::ESD_EXE_CODE : GOFF::ESD_EXE_DATA;
+    MCSectionGOFF *PR = Ctx.getGOFFSection(Kind, PartName, PRAttrOverride, ED);
+    getStreamer().switchSection(PR);
+  } else {
+    getStreamer().switchSection(ED);
+  }
+  return false;
+}
+
+bool HLASMAsmParser::parseDirectiveXATTR(StringRef SymName, SMLoc Loc) {
+  if (SymName.empty())
+    return Error(Loc, "XATTR requires a label (symbol name) in column 1");
+
+  MCSymbol *Sym = getContext().getOrCreateSymbol(SymName);
+  auto *GOFFSym = static_cast<MCSymbolGOFF *>(Sym);
+
+  // Mark redefinable so repeated XATTR on same symbol is allowed.
+  Sym->setRedefinable(true);
+
+  // Defaults.
+  GOFF::ESDLinkageType Linkage = GOFF::ESD_LT_XPLink;
+  GOFF::ESDExecutable Executable = GOFF::ESD_EXE_Unspecified;
+  bool IsIndirect = false;
+  GOFF::ESDBindingScope BindingScope = GOFF::ESD_BSC_Unspecified;
+  StringRef PSectName;
+
+  bool SeenLinkage = false;
+
+  // Parse comma-separated key(val) options until EOL.
+  while (!isEOL()) {
+    parseOptionalComma();
+    if (isEOL())
+      break;
+    StringRef Key;
+    SMLoc KeyLoc = Lexer.getLoc();
+    if (parseIdentifier(Key))
+      return TokError("expected XATTR keyword");
+
+    std::string KeyU = Key.upper();
+    if (KeyU == "LINKAGE") {
+      StringRef Val;
+      if (parseParenIdent(Val, KeyU))
+        return true;
+      std::string ValU = Val.upper();
+      if (ValU == "OS")
+        Linkage = GOFF::ESD_LT_OS;
+      else if (ValU == "XPLINK")
+        Linkage = GOFF::ESD_LT_XPLink;
+      else
+        return Error(KeyLoc, "unknown LINKAGE value '" + Val + "'");
+      SeenLinkage = true;
+    } else if (KeyU == "REFERENCE") {
+      skipSpaces();
+      if (Lexer.isNot(AsmToken::LParen))
+        return TokError("expected '(' after REFERENCE");
+      Lex();
+      // Parse comma-separated reference flags: CODE|DATA, INDIRECT.
+      while (Lexer.isNot(AsmToken::RParen) && !isEOL()) {
+        skipSpaces();
+        StringRef Flag;
+        SMLoc FlagLoc = Lexer.getLoc();
+        if (parseIdentifier(Flag))
+          return TokError("expected REFERENCE flag");
+        std::string FlagU = Flag.upper();
+        if (FlagU == "CODE")
+          Executable = GOFF::ESD_EXE_CODE;
+        else if (FlagU == "DATA")
+          Executable = GOFF::ESD_EXE_DATA;
+        else if (FlagU == "INDIRECT")
+          IsIndirect = true;
+        else
+          return Error(FlagLoc, "unknown REFERENCE flag '" + Flag + "'");
+        parseOptionalComma();
+      }
+      skipSpaces();
+      if (Lexer.isNot(AsmToken::RParen))
+        return TokError("expected ')' after REFERENCE flags");
+      Lex();
+    } else if (KeyU == "PSECT") {
+      if (parseParenIdent(PSectName, KeyU))
+        return true;
+    } else if (KeyU == "SCOPE") {
+      StringRef Val;
+      if (parseParenIdent(Val, KeyU))
+        return true;
+      std::string ValU = Val.upper();
+      BindingScope = StringSwitch<GOFF::ESDBindingScope>(ValU)
+                         .Case("SECTION", GOFF::ESD_BSC_Section)
+                         .Case("MODULE", GOFF::ESD_BSC_Module)
+                         .Case("LIBRARY", GOFF::ESD_BSC_Library)
+                         .Case("EXPORT", GOFF::ESD_BSC_ImportExport)
+                         .Default(GOFF::ESD_BSC_Unspecified);
+      if (BindingScope == GOFF::ESD_BSC_Unspecified)
+        return Error(KeyLoc, "unknown SCOPE value '" + Val + "'");
+    } else {
+      // Unknown / future key — skip the optional (val) argument.
+      if (Lexer.is(AsmToken::LParen)) {
+        Lex();
+        unsigned Depth = 1;
+        while (Depth > 0 && Lexer.isNot(AsmToken::Eof)) {
+          if (Lexer.is(AsmToken::LParen))
+            ++Depth;
+          else if (Lexer.is(AsmToken::RParen))
+            --Depth;
+          Lex();
+        }
+      }
+    }
+    parseOptionalComma();
+  }
+
+  if (!SeenLinkage)
+    return Error(Loc, "XATTR requires at least LINKAGE(OS|XPLINK)");
+
+  // Apply linkage.
+  GOFFSym->setLinkage(Linkage);
+
+  // Apply code/data reference type.
+  if (Executable != GOFF::ESD_EXE_Unspecified)
+    GOFFSym->setCodeData(Executable);
+
+  // Apply indirect reference flag.
+  if (IsIndirect)
+    GOFFSym->setIndirect(true);
+
+  // Apply PSECT (associated data area section).
+  // PSECT names a PR section created by a prior CATTR PART(...).
+  // Use lookupGOFFSection to find it by name prefix in the uniquing map.
+  if (!PSectName.empty()) {
+    MCSectionGOFF *PSectSection = getContext().lookupGOFFSection(
+        getContext().getCanonicalHLASMName(PSectName));
+    if (PSectSection && PSectSection->isPR())
+      GOFFSym->setADA(PSectSection);
+  }
+
+  // Apply binding scope. SCOPE(EXPORT) implies the symbol is global.
+  if (BindingScope != GOFF::ESD_BSC_Unspecified) {
+    if (BindingScope == GOFF::ESD_BSC_ImportExport)
+      getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+  }
+
+  // If the XATTR label names the current PR section's own symbol, emit it
+  // as a label so the symbol becomes defined in that section. Without this,
+  // the MCSymbol remains undefined and later triggers a spurious
+  // defineExtern call in the GOFF writer.
+  // After emitting, mark the symbol redefinable so that a following DS/DC
+  // directive (which calls emitLabel with the same name after any alignment
+  // padding) can move the symbol to the correct post-alignment offset.
+  if (MCSection *CurSec = getStreamer().getCurrentSectionOnly()) {
+    auto *PRSec = static_cast<MCSectionGOFF *>(CurSec);
+    if (PRSec->isPR() && PRSec->getName().equals_insensitive(SymName)) {
+      getStreamer().emitLabel(Sym, Loc);
+      Sym->setRedefinable(true);
+    }
+  }
+
+  return false;
+}
+
+bool HLASMAsmParser::parseDirectiveALIAS(StringRef SymName, SMLoc Loc) {
+  MCSection *CurSec = getStreamer().getCurrentSectionOnly();
+  if (SymName.empty()) {
+    if (!CurSec)
+      return Error(Loc,
+                   "ALIAS requires a label in column 1 or an active section");
+    SymName = CurSec->getName();
+  }
+
+  skipSpaces();
+  std::string AliasStr;
+
+  if (Lexer.is(AsmToken::Identifier) &&
+      getTok().getString().upper() == "C") {
+    // Character string with C'...' prefix:
+    Lexer.setLexHLASMStrings(false);
+    Lexer.setLexMasmStrings(true);
+    Lex(); // consume "C", lazily lexes '...'
+    AsmToken QuoteTok = getTok();
+    Lexer.setLexMasmStrings(false);
+    Lexer.setLexHLASMStrings(true);
+    Lex(); // consume the string token
+
+    if (QuoteTok.isNot(AsmToken::String))
+      return TokError("expected quoted string after ALIAS C");
+
+    std::string RawStr = stripHLASMContinuations(QuoteTok.getString(),
+                                                 getColumn(QuoteTok.getLoc()));
+    StringRef Raw = RawStr;
+    if (Raw.size() < 2 || Raw.front() != '\'' || Raw.back() != '\'')
+      return TokError("malformed string in ALIAS directive");
+    AliasStr = unescapeHLASMString(Raw.slice(1, Raw.size() - 1));
+  } else if (Lexer.is(AsmToken::String)) {
+    std::string RawStr = stripHLASMContinuations(getTok().getString(),
+                                                 getColumn(getTok().getLoc()));
+    StringRef Raw = RawStr;
+    if (Raw.size() >= 2 && Raw.front() == '\'' && Raw.back() == '\'') {
+      AliasStr = unescapeHLASMString(Raw.slice(1, Raw.size() - 1));
+    } else if (Raw.size() >= 2 && Raw.front() == '"' && Raw.back() == '"') {
+      AliasStr = Raw.slice(1, Raw.size() - 1).str();
+    } else {
+      return TokError("malformed string in ALIAS directive");
+    }
+    Lex();
+  } else if (Lexer.is(AsmToken::Identifier)) {
+    AliasStr = getTok().getString().str();
+    Lex();
+  } else {
+    return TokError(
+        "expected alias name (C'string' or identifier) in ALIAS directive");
+  }
+
+  if (!isEOL())
+    return TokError("unexpected token after ALIAS");
+
+  StringRef AllocatedAlias = getContext().allocateString(AliasStr);
+  MCSymbol *Sym = getContext().getOrCreateSymbol(SymName);
+  auto *GOFFSym = static_cast<MCSymbolGOFF *>(Sym);
+  GOFFSym->setExternalName(AllocatedAlias);
+
+  if (CurSec && CurSec->getName() == SymName) {
+    static_cast<MCSectionGOFF *>(CurSec)->setExternalName(AllocatedAlias);
+  }
+
   return false;
 }
 
@@ -6789,6 +7297,12 @@ bool HLASMAsmParser::parseStatement(ParseStatementInfo &Info,
   std::string OpU = OperationEntryVal.upper();
   if (OpU == "CSECT")
     return parseDirectiveCSECT(LabelVal, StmtLoc);
+  if (OpU == "CATTR")
+    return parseDirectiveCATTR(LabelVal, StmtLoc);
+  if (OpU == "XATTR")
+    return parseDirectiveXATTR(LabelVal, StmtLoc);
+  if (OpU == "ALIAS")
+    return parseDirectiveALIAS(LabelVal, StmtLoc);
   if (OpU == "EXTRN" || OpU == "WXTRN")
     return parseDirectiveEXTRN(OperationEntryVal, OperationEntryLoc);
   if (OpU == "ENTRY")
