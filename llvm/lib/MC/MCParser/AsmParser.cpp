@@ -764,6 +764,7 @@ private:
   bool parseDirectiveXATTR(StringRef SymName, SMLoc Loc);
   bool parseDirectiveALIAS(StringRef SymName, SMLoc Loc);
   bool parseDirectiveEQU(StringRef SymName, SMLoc Loc);
+  bool parseDirectiveDS(StringRef SymName, SMLoc Loc);
   bool parseDirectiveDC(StringRef SymName, SMLoc Loc);
   bool parseDirectiveEXTRN(StringRef DirName, SMLoc Loc);
   bool parseDirectiveENTRY(StringRef DirName, SMLoc Loc);
@@ -7175,6 +7176,48 @@ bool HLASMAsmParser::parseDirectiveEQU(StringRef SymName, SMLoc Loc) {
   return false;
 }
 
+bool HLASMAsmParser::parseDirectiveDS(StringRef SymName, SMLoc Loc) {
+  int64_t DupFactor = 0;
+  if (Lexer.is(AsmToken::Integer)) {
+    DupFactor = getTok().getIntVal();
+    Lex();
+  }
+
+  if (Lexer.isNot(AsmToken::Identifier))
+    return TokError("expected DS type character (B, H, F, D, Q)");
+
+  std::string TypeStr = getTok().getString().upper();
+  Lex();
+
+  if (!isEOL())
+    return TokError("unexpected token in DS directive");
+
+  if (DupFactor != 0)
+    return Error(Loc, "DS with non-zero duplication factor not yet supported");
+
+  unsigned AlignBytes = StringSwitch<unsigned>(TypeStr)
+                            .Case("B", 1)
+                            .Case("H", 2)
+                            .Case("F", 4)
+                            .Case("D", 8)
+                            .Case("Q", 16)
+                            .Default(0);
+
+  if (AlignBytes == 0)
+    return Error(Loc, "unsupported DS type '" + TypeStr + "'");
+
+  Align Alignment(AlignBytes);
+
+  getStreamer().emitValueToAlignment(Alignment);
+
+  if (!SymName.empty()) {
+    MCSymbol *Sym = getContext().getOrCreateSymbol(SymName);
+    getStreamer().emitLabel(Sym, Loc);
+  }
+
+  return false;
+}
+
 bool HLASMAsmParser::parseDirectiveDC(StringRef SymName, SMLoc Loc) {
   if (!SymName.empty()) {
     MCSymbol *Sym = getContext().getOrCreateSymbol(SymName);
@@ -7632,6 +7675,8 @@ bool HLASMAsmParser::parseStatement(ParseStatementInfo &Info,
     return parseDirectiveALIAS(LabelVal, StmtLoc);
   if (OpU == "EQU")
     return parseDirectiveEQU(LabelVal, StmtLoc);
+  if (OpU == "DS")
+    return parseDirectiveDS(LabelVal, StmtLoc);
   if (OpU == "DC")
     return parseDirectiveDC(LabelVal, StmtLoc);
   if (OpU == "EXTRN" || OpU == "WXTRN")
