@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SystemZHLASMAsmStreamer.h"
+#include "SystemZMCAsmInfo.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/GOFF.h"
@@ -593,6 +594,15 @@ static void printAddrConstPrefix(raw_ostream &OS, unsigned Size) {
     OS << "AD(";
   else
     OS << "AL" << Size << '(';
+}
+
+void SystemZHLASMAsmStreamer::emitAssignment(MCSymbol *Symbol,
+                                             const MCExpr *Value) {
+  Symbol->print(OS, MAI);
+  OS << " EQU ";
+  MAI->printExpr(OS, *Value);
+  EmitEOL();
+  MCStreamer::emitAssignment(Symbol, Value);
 }
 
 bool SystemZHLASMAsmStreamer::emitSymbolAttribute(MCSymbol *Sym,

@@ -762,6 +762,7 @@ private:
   bool parseDirectiveCATTR(StringRef EDName, SMLoc Loc);
   bool parseDirectiveXATTR(StringRef SymName, SMLoc Loc);
   bool parseDirectiveALIAS(StringRef SymName, SMLoc Loc);
+  bool parseDirectiveEQU(StringRef SymName, SMLoc Loc);
   bool parseDirectiveEXTRN(StringRef DirName, SMLoc Loc);
   bool parseDirectiveENTRY(StringRef DirName, SMLoc Loc);
   bool parseDirectiveEND(StringRef DirName, SMLoc Loc);
@@ -7142,6 +7143,36 @@ bool HLASMAsmParser::parseDirectiveALIAS(StringRef SymName, SMLoc Loc) {
   return false;
 }
 
+bool HLASMAsmParser::parseDirectiveEQU(StringRef SymName, SMLoc Loc) {
+  if (SymName.empty())
+    return Error(Loc, "EQU requires a label (symbol name) in column 1");
+
+  const MCExpr *Value = nullptr;
+  if (parseExpression(Value))
+    return true;
+
+  // HLASM EQU may have optional length and type fields: EQU expr,length,type.
+  // Consume any optional comma-separated trailing arguments until EOL.
+  while (parseOptionalComma() && !isEOL()) {
+    const MCExpr *DummyExpr = nullptr;
+    if (Lexer.is(AsmToken::Identifier) ||
+        Lexer.is(AsmToken::Integer)) {
+      if (parseExpression(DummyExpr))
+        Lex();
+    } else {
+      Lex();
+    }
+  }
+
+  if (!isEOL())
+    return TokError("unexpected token in EQU directive");
+
+  MCSymbol *Sym = getContext().getOrCreateSymbol(SymName);
+  Sym->setRedefinable(true);
+  getStreamer().emitAssignment(Sym, Value);
+  return false;
+}
+
 bool HLASMAsmParser::parseDirectiveEXTRN(StringRef DirName, SMLoc Loc) {
   bool IsWeak = DirName.upper() == "WXTRN";
 
@@ -7303,6 +7334,8 @@ bool HLASMAsmParser::parseStatement(ParseStatementInfo &Info,
     return parseDirectiveXATTR(LabelVal, StmtLoc);
   if (OpU == "ALIAS")
     return parseDirectiveALIAS(LabelVal, StmtLoc);
+  if (OpU == "EQU")
+    return parseDirectiveEQU(LabelVal, StmtLoc);
   if (OpU == "EXTRN" || OpU == "WXTRN")
     return parseDirectiveEXTRN(OperationEntryVal, OperationEntryLoc);
   if (OpU == "ENTRY")
