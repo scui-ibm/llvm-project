@@ -54,6 +54,7 @@
 #include "llvm/MC/SectionKind.h"
 #include "llvm/Support/Base64.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/ConvertEBCDIC.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/MathExtras.h"
@@ -763,6 +764,7 @@ private:
   bool parseDirectiveXATTR(StringRef SymName, SMLoc Loc);
   bool parseDirectiveALIAS(StringRef SymName, SMLoc Loc);
   bool parseDirectiveEQU(StringRef SymName, SMLoc Loc);
+  bool parseDirectiveDC(StringRef SymName, SMLoc Loc);
   bool parseDirectiveEXTRN(StringRef DirName, SMLoc Loc);
   bool parseDirectiveENTRY(StringRef DirName, SMLoc Loc);
   bool parseDirectiveEND(StringRef DirName, SMLoc Loc);
@@ -7173,6 +7175,300 @@ bool HLASMAsmParser::parseDirectiveEQU(StringRef SymName, SMLoc Loc) {
   return false;
 }
 
+bool HLASMAsmParser::parseDirectiveDC(StringRef SymName, SMLoc Loc) {
+  if (!SymName.empty()) {
+    MCSymbol *Sym = getContext().getOrCreateSymbol(SymName);
+    getStreamer().emitLabel(Sym, Loc);
+  }
+
+  do {
+    skipSpaces();
+
+    // Optional duplication factor: DC <n>XL<m>'...' repeats the item n times.
+    unsigned DupFactor = 1;
+    if (Lexer.is(AsmToken::Integer)) {
+      int64_t Val = getTok().getIntVal();
+      if (Val < 1)
+        return TokError("DC duplication factor must be a positive integer");
+      DupFactor = static_cast<unsigned>(Val);
+      Lex(); // consume the integer
+      skipSpaces();
+    }
+
+    if (Lexer.isNot(AsmToken::Identifier))
+      return TokError(
+          "expected DC type (VD, QD, RD, AD, A, AL<n>, XL<n>, X, CE, CA)");
+
+    // Peek at the type string before consuming the token.
+    std::string TypeStr = getTok().getString().upper();
+    SMLoc ItemLoc = Lexer.getLoc();
+    auto &MAI = Lexer.getMAI();
+
+    // -----------------------------------------------------------------------
+    // DC XL<n>'<hexdigits>' or DC X'<hexdigits>'  –  hex byte literal
+    //
+    // LexHLASMStrings=true rejects single-quote strings. Disable it before
+    // consuming the type token, so the lazy-lex of the following '...'
+    // token succeeds. Restore both flags afterwards.
+    // -----------------------------------------------------------------------
+    if ((TypeStr.size() >= 3 && TypeStr[0] == 'X' && TypeStr[1] == 'L') ||
+        TypeStr == "X") {
+      unsigned ByteCount = 0;
+      bool HasExplicitLength = false;
+      if (TypeStr != "X") {
+        StringRef CountStr = StringRef(TypeStr).drop_front(2);
+        if (CountStr.getAsInteger(10, ByteCount) || ByteCount == 0)
+          return Error(ItemLoc, "invalid XL byte count in DC XL<n>");
+        HasExplicitLength = true;
+      }
+
+      Lexer.setLexHLASMStrings(false);
+      Lexer.setLexMasmStrings(true);
+      Lex(); // consume "XL<n>" / "X"; lazily lexes following '...' token
+      // Copy the token — getTok() returns a reference that becomes stale
+      // once the next Lex() call modifies CurTok.
+      AsmToken QuoteTok = getTok();
+      Lexer.setLexMasmStrings(false);
+      Lexer.setLexHLASMStrings(true);
+      Lex(); // consume the string token
+
+      if (QuoteTok.isNot(AsmToken::String))
+        return TokError("expected quoted hex string after DC " + TypeStr);
+
+      // Strip surrounding single quotes.
+      std::string RawStr = stripHLASMContinuations(
+          QuoteTok.getString(), getColumn(QuoteTok.getLoc()));
+      StringRef Raw = RawStr;
+      if (Raw.size() < 2 || Raw.front() != '\'' || Raw.back() != '\'')
+        return TokError("malformed hex string in DC " + TypeStr);
+      StringRef Hex = Raw.slice(1, Raw.size() - 1);
+
+      if (!HasExplicitLength)
+        ByteCount = (Hex.size() + 1) / 2;
+
+      std::string PaddedHex;
+      if (Hex.size() < ByteCount * 2) {
+        // HLASM pads hex constants on the left with zeros.
+        PaddedHex = std::string(ByteCount * 2 - Hex.size(), '0') + Hex.str();
+        Hex = PaddedHex;
+      } else if (Hex.size() > ByteCount * 2) {
+        return Error(ItemLoc, "DC " + TypeStr + " requires at most " +
+                                  std::to_string(ByteCount * 2) +
+                                  " hex digits, got " +
+                                  std::to_string(Hex.size()));
+      }
+
+      // Emit the bytes — decode two hex digits at a time.
+      SmallVector<char, 32> Bytes;
+      Bytes.resize(ByteCount);
+      for (unsigned I = 0; I < ByteCount; ++I) {
+        unsigned Hi = hexDigitValue(Hex[2 * I]);
+        unsigned Lo = hexDigitValue(Hex[2 * I + 1]);
+        if (Hi == ~0U || Lo == ~0U)
+          return Error(ItemLoc, "invalid hex digit in DC " + TypeStr);
+        Bytes[I] = static_cast<char>((Hi << 4) | Lo);
+      }
+      for (unsigned D = 0; D < DupFactor; ++D)
+        getStreamer().emitBytes(StringRef(Bytes.data(), Bytes.size()));
+      continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // DC CE['...'] / CA['...']  –  EBCDIC / ASCII character constant
+    //
+    // CE[L<n>]'<chars>' emits the characters converted to EBCDIC-1047.
+    // CA[L<n>]'<chars>' emits the characters as ASCII.
+    // Without a length, the constant is as long as the character string. With
+    // an explicit length, the string is padded on the right with blanks or
+    // truncated on the right.
+    // -----------------------------------------------------------------------
+    if (TypeStr.size() >= 2 && TypeStr[0] == 'C' &&
+        (TypeStr[1] == 'E' || TypeStr[1] == 'A') &&
+        (TypeStr.size() == 2 || TypeStr[2] == 'L')) {
+      bool IsEBCDIC = TypeStr[1] == 'E';
+      unsigned ByteCount = 0;
+      bool HasExplicitLength = TypeStr.size() > 2;
+      if (HasExplicitLength) {
+        StringRef CountStr = StringRef(TypeStr).drop_front(3);
+        if (CountStr.getAsInteger(10, ByteCount) || ByteCount == 0)
+          return Error(ItemLoc, "invalid length in DC " + TypeStr);
+      }
+
+      Lexer.setLexHLASMStrings(false);
+      Lexer.setLexMasmStrings(true);
+      Lex(); // consume "CE[L<n>]" / "CA[L<n>]"; lazily lexes '...'
+      AsmToken QuoteTok = getTok();
+      Lexer.setLexMasmStrings(false);
+      Lexer.setLexHLASMStrings(true);
+      Lex(); // consume the string token
+
+      if (QuoteTok.isNot(AsmToken::String))
+        return TokError("expected quoted string after DC " + TypeStr);
+
+      std::string RawStr = stripHLASMContinuations(
+          QuoteTok.getString(), getColumn(QuoteTok.getLoc()));
+      StringRef Raw = RawStr;
+      if (Raw.size() < 2 || Raw.front() != '\'' || Raw.back() != '\'')
+        return TokError("malformed character string in DC " + TypeStr);
+      std::string Chars = unescapeHLASMString(Raw.slice(1, Raw.size() - 1));
+
+      SmallVector<char, 32> Bytes;
+      if (IsEBCDIC) {
+        if (ConverterEBCDIC::convertToEBCDIC(Chars, Bytes))
+          return Error(ItemLoc, "character not representable in EBCDIC in DC " +
+                                    TypeStr);
+      } else {
+        Bytes.append(Chars.begin(), Chars.end());
+      }
+
+      if (HasExplicitLength)
+        Bytes.resize(ByteCount, IsEBCDIC ? '\x40' : ' ');
+
+      for (unsigned D = 0; D < DupFactor; ++D)
+        getStreamer().emitBytes(StringRef(Bytes.data(), Bytes.size()));
+      continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // DC VD/RD/QD/AD/JD/A/AL/Q/QL<n>(<expr>)  –  address constants
+    // -----------------------------------------------------------------------
+    unsigned Size = 4;
+    if (TypeStr == "VD" || TypeStr == "RD" || TypeStr == "QD" ||
+        TypeStr == "AD" || TypeStr == "JD") {
+      Size = 8;
+    } else if (TypeStr == "V" || TypeStr == "R" || TypeStr == "Q" ||
+               TypeStr == "A" || TypeStr == "J") {
+      Size = 4;
+    } else if (TypeStr.size() >= 3 &&
+               (TypeStr[0] == 'V' || TypeStr[0] == 'Q' || TypeStr[0] == 'A') &&
+               TypeStr[1] == 'L') {
+      StringRef CountStr = StringRef(TypeStr).drop_front(2);
+      if (CountStr.getAsInteger(10, Size) || Size == 0 || Size > 8)
+        return Error(ItemLoc, "invalid AL byte count in DC AL<n>");
+    } else {
+      return Error(ItemLoc,
+                   "unsupported DC type '" + TypeStr +
+                       "' (supported: VD, RD, QD, AD, JD, *L<n>, XL<n>, "
+                       "CE, CA)");
+    }
+    uint16_t Spec = *MAI.getSpecifierForName(TypeStr.substr(0, 1) + "D");
+
+    // Consume the type identifier.
+    Lex();
+
+    skipSpaces();
+    if (Lexer.isNot(AsmToken::LParen))
+      return TokError("expected '(' after DC " + TypeStr);
+    Lex();
+
+    const MCExpr *Value = nullptr;
+    SMLoc SymLoc = Lexer.getLoc();
+
+    // Check for nested address specifier, e.g. QD(sym)+XL8'0' inside AD(...)
+    std::string InnerType;
+    if (Lexer.is(AsmToken::Identifier) &&
+        Lexer.peekTok().is(AsmToken::LParen)) {
+      std::string PeekStr = getTok().getString().upper();
+      if (PeekStr == "QD" || PeekStr == "RD" || PeekStr == "VD" ||
+          PeekStr == "AD" || PeekStr == "JD" || PeekStr == "Q" ||
+          PeekStr == "R" || PeekStr == "V" || PeekStr == "A" ||
+          PeekStr == "J") {
+        InnerType = PeekStr;
+      }
+    }
+
+    if (!InnerType.empty()) {
+      // Consume inner type (e.g. "QD") and '('
+      Lex();
+      Lex();
+      StringRef InnerSymName;
+      if (parseHLASMSymName(InnerSymName))
+        return TokError("expected symbol name in " + InnerType);
+      skipSpaces();
+      if (Lexer.isNot(AsmToken::RParen))
+        return TokError("expected ')' after " + InnerType + " symbol");
+      Lex(); // consume inner ')'
+
+      uint16_t InnerSpec =
+          *MAI.getSpecifierForName(InnerType.substr(0, 1) + "D");
+
+      MCSymbol *InnerSym = getContext().getOrCreateSymbol(
+          getContext().getCanonicalHLASMName(InnerSymName));
+      // Use MCSpecifierExpr so that the constant type is printed as e.g.
+      // VD(sym) in assembly output.
+      Value =
+          MCSpecifierExpr::create(InnerSym, InnerSpec, getContext(), SymLoc);
+
+      // Handle optional + or - offset, e.g. +XL8'0' or +XL8'16' or +16
+      while (Lexer.is(AsmToken::Plus) || Lexer.is(AsmToken::Minus)) {
+        bool IsAdd = Lexer.is(AsmToken::Plus);
+        Lex(); // consume '+' or '-'
+
+        const MCExpr *OffsetExpr = nullptr;
+        // Check for XL<n>'<hex>' or X'<hex>' literal as offset
+        if (Lexer.is(AsmToken::Identifier)) {
+          std::string OffTypeStr = getTok().getString().upper();
+          if (StringRef(OffTypeStr).starts_with("XL") || OffTypeStr == "X") {
+            Lexer.setLexHLASMStrings(false);
+            Lexer.setLexMasmStrings(true);
+            Lex();
+            AsmToken QuoteTok = getTok();
+            Lexer.setLexMasmStrings(false);
+            Lexer.setLexHLASMStrings(true);
+            Lex();
+
+            if (QuoteTok.isNot(AsmToken::String))
+              return TokError("expected quoted hex string in offset");
+            std::string RawStr = stripHLASMContinuations(
+                QuoteTok.getString(), getColumn(QuoteTok.getLoc()));
+            StringRef Raw = RawStr;
+            if (Raw.size() < 2 || Raw.front() != '\'' || Raw.back() != '\'')
+              return TokError("malformed hex string in offset");
+            StringRef Hex = Raw.slice(1, Raw.size() - 1);
+            uint64_t OffsetVal = 0;
+            if (Hex.getAsInteger(16, OffsetVal))
+              return TokError("invalid hex digits in offset");
+            OffsetExpr = MCConstantExpr::create(OffsetVal, getContext());
+          }
+        }
+        if (!OffsetExpr) {
+          if (parseExpression(OffsetExpr))
+            return true;
+        }
+
+        Value = IsAdd
+                    ? MCBinaryExpr::createAdd(Value, OffsetExpr, getContext())
+                    : MCBinaryExpr::createSub(Value, OffsetExpr, getContext());
+      }
+    } else {
+      const MCExpr *SymExpr = nullptr;
+      if (parseExpression(SymExpr))
+        return true;
+
+      Value = SymExpr;
+      uint16_t S_None = *MAI.getSpecifierForName("AD");
+      if (Spec != S_None) {
+        if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(SymExpr))
+          Value = MCSpecifierExpr::create(&SRE->getSymbol(), Spec, getContext(),
+                                          SymLoc);
+      }
+    }
+
+    skipSpaces();
+    if (Lexer.isNot(AsmToken::RParen))
+      return TokError("expected ')' in DC " + TypeStr);
+    Lex();
+
+    for (unsigned D = 0; D < DupFactor; ++D)
+      getStreamer().emitValue(Value, Size, Loc);
+  } while (parseOptionalComma() && !isEOL());
+
+  if (!isEOL())
+    return TokError("unexpected token after DC");
+
+  return false;
+}
+
 bool HLASMAsmParser::parseDirectiveEXTRN(StringRef DirName, SMLoc Loc) {
   bool IsWeak = DirName.upper() == "WXTRN";
 
@@ -7336,6 +7632,8 @@ bool HLASMAsmParser::parseStatement(ParseStatementInfo &Info,
     return parseDirectiveALIAS(LabelVal, StmtLoc);
   if (OpU == "EQU")
     return parseDirectiveEQU(LabelVal, StmtLoc);
+  if (OpU == "DC")
+    return parseDirectiveDC(LabelVal, StmtLoc);
   if (OpU == "EXTRN" || OpU == "WXTRN")
     return parseDirectiveEXTRN(OperationEntryVal, OperationEntryLoc);
   if (OpU == "ENTRY")
